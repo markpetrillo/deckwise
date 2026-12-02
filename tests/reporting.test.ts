@@ -1,11 +1,29 @@
 import {test} from "node:test";
 import assert from "node:assert/strict";
-import {reportEvidence,practiceEvidence} from "../src/reporting";
+import {reportEvidence,practiceEvidence,automaticCoverage} from "../src/reporting";
 import {type Attempt,type Direction,type AnswerFormat} from "../src/core";
 const DAY=86400000,now=Date.parse("2026-11-08T12:00:00-05:00");
 const answer=(id:string,at:number,direction:Direction="card-number",answerFormat?:AnswerFormat):Attempt=>({id,sessionId:id,position:1,direction,at,firstCorrect:true,wrong:0,hint:false,revealed:false,elapsedMs:1000,interrupted:false,recentExposure:false,...(answerFormat?{answerFormat}:{})});
 const ids=(a:Attempt[])=>a.map(a=>a.id);
 
+test("both-way Automatic requires qualified evidence in each direction of the same format",()=>{
+ const attempts:Attempt[]=[];
+ for(const direction of ["card-number","number-card"] as const){
+  for(let i=0;i<8;i++)attempts.push({...answer(direction+i,now-10000+i,direction,"direct-recall"),elapsedMs:1500});
+ }
+ assert.equal(automaticCoverage(attempts,"direct-recall",3,now).automatic,1);
+ assert.equal(automaticCoverage(attempts,"direct-recall",2,now).automatic,0);
+ attempts.at(-1)!.recentExposure=true;
+ attempts.push(answer("mc",now,"number-card","multiple-choice"),answer("seq",now,"sequence-backward","direct-recall"));
+ let status=automaticCoverage(attempts,"direct-recall",3,now);
+ assert.equal(status.automatic,0);assert.equal(status.cards[0].cardNumber,"Automatic");assert.equal(status.cards[0].numberCard,"Fast");
+ attempts.push(answer("fresh",now,"number-card","direct-recall"));
+ assert.equal(automaticCoverage(attempts,"direct-recall",3,now).automatic,1);
+ attempts.push({...answer("miss",now+100,"card-number","direct-recall"),firstCorrect:false,wrong:1});
+ status=automaticCoverage(attempts,"direct-recall",3,now+100);
+ assert.equal(status.automatic,0);assert.equal(status.cards[0].numberCard,"Automatic");
+ assert.equal(status.cards[1].numberCard,"Unseen");
+});
 test("report windows include exact rolling boundaries and exclude the preceding millisecond",()=>{
  const history=[answer("now",now),answer("week",now-7*DAY),answer("week-before",now-7*DAY-1),answer("month",now-30*DAY),answer("month-before",now-30*DAY-1)];
  assert.deepEqual(ids(reportEvidence(history,"all","all","7",now)),["now","week"]);

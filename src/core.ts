@@ -59,7 +59,13 @@ export interface Attempt {
   finalElapsedMs?: number;
 }
 export interface FocusMapping {position:number; direction:Direction}
-export interface FocusPlan {mappings:FocusMapping[]; target:number; elapsedMs:number; completed:boolean; kind?:"weakest"|"recheck"|"confusion"; passes?:1|3; sourceSessionId?:string; recheckStage?:"later"|"next-day"}
+export interface FocusPlan {
+  mappings:FocusMapping[]; target:number; elapsedMs:number; completed:boolean;
+  kind?:"weakest"|"recheck"|"confusion"; passes?:1|3;
+  /** Indexes into mappings, in presentation order. Older drills used a fixed cycle. */
+  order?:number[];
+  sourceSessionId?:string; recheckStage?:"later"|"next-day"; targetSeconds?:number;
+}
 export interface BenchmarkPlan {mappings:FocusMapping[]; elapsedMs:number; completed:boolean}
 export const sessionTarget=(s:Session)=>s.runTarget ?? s.focus?.target ?? s.benchmark?.mappings.length;
 export interface Session {
@@ -404,7 +410,7 @@ export function validate(raw: unknown): Data {
   if(d.settings.focusSize!==undefined && ![5,6,8].includes(d.settings.focusSize))throw Error("Invalid drill size.");
   if (!validFormat(d.settings.answerFormat) || !validFormat(d.settings.sequenceAnswerFormat)) throw Error("Invalid answer format.");
   const sessionFormats = new Map<string,AnswerFormat>();
-  const benchmarkOffsets=new Map<string,number>();
+  const plannedOffsets=new Map<string,number>();
   const sessionIds = new Set<string>(),
     attemptIds = new Set<string>();
   for (const s of d.sessions) {
@@ -431,6 +437,15 @@ export function validate(raw: unknown): Data {
     if(s.focus){const f=s.focus;
       if(f.kind!==undefined && !["weakest","recheck","confusion"].includes(f.kind) || f.passes!==undefined && ![1,3].includes(f.passes))throw Error("Invalid drill kind.");
       if(f.kind==="recheck" ? f.passes!==1 || typeof f.sourceSessionId!=="string" || !f.sourceSessionId || !["later","next-day"].includes(f.recheckStage??"") : f.sourceSessionId!==undefined || f.recheckStage!==undefined || f.passes===1)throw Error("Invalid recheck metadata.");
+      if(f.targetSeconds!==undefined && (f.kind!=="recheck" || !finite(f.targetSeconds) || f.targetSeconds<1 || f.targetSeconds>30))throw Error("Invalid recheck speed target.");
+      if(f.order!==undefined){
+        const size=f.mappings.length;
+        if(f.kind!=="weakest" || !Array.isArray(f.order) || f.order.length!==f.target ||
+            f.order.some(i=>!Number.isInteger(i) || i<0 || i>=size))throw Error("Invalid drill order.");
+        for(let start=0;start<f.target;start+=size){
+          if(new Set(f.order.slice(start,start+size)).size!==size)throw Error("Invalid drill round.");
+        }
+      }
     }
     if(s.benchmark!==undefined){const b=s.benchmark;
       const dirs=s.mode==="mixed"?["card-number","number-card"]:[s.mode];
@@ -483,15 +498,18 @@ export function validate(raw: unknown): Data {
         a.submissions.length>0 && (a.submissions[0].position===a.position)!==a.firstCorrect ||
         a.submissions.some((s,i)=>s.position===a.position && i!==a.submissions!.length-1))throw Error("Invalid submitted answers.");
     }
-    if(session.benchmark){
-      const offset=benchmarkOffsets.get(a.sessionId)??0;
-      const expected=session.benchmark.mappings[offset];
-      benchmarkOffsets.set(a.sessionId,offset+1);
-      if(!expected || expected.position!==a.position || expected.direction!==a.direction)throw Error("Answer outside benchmark order.");
+    if(session.benchmark || session.focus?.order){
+      const offset=plannedOffsets.get(a.sessionId)??0;
+      const expected=session.benchmark ? session.benchmark.mappings[offset] : session.focus!.mappings[session.focus!.order![offset]];
+      plannedOffsets.set(a.sessionId,offset+1);
+      if(!expected || expected.position!==a.position || expected.direction!==a.direction)throw Error("Answer outside planned order.");
     }
     attemptIds.add(a.id);
   }
-  for(const s of d.sessions)if(s.benchmark?.completed && (s.endedAt===null || benchmarkOffsets.get(s.id)!==s.benchmark.mappings.length))throw Error("Incomplete benchmark marked complete.");
+  for(const s of d.sessions){
+    const expected=s.benchmark?.completed ? s.benchmark.mappings.length : s.focus?.order && s.focus.completed ? s.focus.target : undefined;
+    if(expected!==undefined && (s.endedAt===null || plannedOffsets.get(s.id)!==expected))throw Error("Incomplete plan marked complete.");
+  }
   for (const [k, m] of Object.entries(d.memory)) {
     if (
       !/^(direct-recall:)?(card-number|number-card|sequence-forward|sequence-backward):([1-9]|[1-4][0-9]|5[0-2])$/.test(k) ||

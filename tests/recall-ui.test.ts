@@ -541,7 +541,7 @@ test("Practice owns both quiz types and Deck only offers the three browse views"
  ui.click("data-deck-mode","ribbon");const next=ui.reload();
  assert.ok(next.app.innerHTML.includes('data-deck-mode="ribbon" aria-pressed="true"'));assert.equal(next.state().deckIndex,30);
 });
-for(const sequence of [false,true])test((sequence?"sequence":"position")+" weakest-five drill cycles three times, keeps direction and survives reload",()=>{
+for(const sequence of [false,true])test((sequence?"sequence":"position")+" weakest-five drill uses its three saved rounds, keeps direction and survives reload",()=>{
  let ui=appHarness(focusSeed(sequence));ui.click("data-view","progress");ui.click("data-stats-type",sequence?"sequence":"position");
  assert.equal(ui.app.innerHTML.includes('data-action="drill-weakest"'),false);
  ui.click("data-view","practice");ui.click("data-practice-type",sequence?"sequence":"position");
@@ -557,12 +557,16 @@ for(const sequence of [false,true])test((sequence?"sequence":"position")+" weake
  for(let i=0;i<15;i++){
   if(i===6){const id=ui.state().q.id;ui=ui.reload(60000);assert.equal(ui.state().paused,true);assert.equal(ui.state().q.id,id);ui.click("data-action","pause");}
   const q=ui.state().q;prompts.push(q.direction+":"+q.position);
-  assert.equal(q.position,chosen[i%5].position);assert.equal(q.direction,chosen[i%5].direction);
+  const expected=chosen[session.focus.order[i]];
+  assert.equal(q.position,expected.position);assert.equal(q.direction,expected.direction);
   ui.advance(200);answerCurrent(ui);
  }
  const d=ui.saved(),finished=d.sessions.at(-1);assert.equal(d.attempts.length,oldCount+15);
  assert.equal(finished.focus.completed,true);assert.equal(finished.focus.elapsedMs,3000);
- assert.equal(new Set(prompts).size,5);assert.deepEqual(prompts.slice(0,5),prompts.slice(5,10));
+ assert.equal(new Set(prompts).size,5);
+ for(let i=0;i<15;i+=5)assert.equal(new Set(prompts.slice(i,i+5)).size,5);
+ assert.notDeepEqual(prompts.slice(0,5),prompts.slice(5,10));
+ assert.deepEqual(finished.focus.order,Array.from(session.focus.order));
  assert.ok(ui.dialogHtml().includes("Drill complete"));assert.deepEqual(validate(d),d);
  ui.click("data-action","summary-progress");assert.ok(ui.app.innerHTML.includes("Drill 5"));
 });
@@ -576,6 +580,101 @@ test("early drill endings preserve wrong answers, hints and incomplete status",(
  assert.equal(a.elapsedMs,300);assert.equal(a.finalElapsedMs,500);assert.equal(d.sessions.at(-1).focus.completed,false);
  assert.ok(ui.dialogHtml().includes("Drill ended"));assert.deepEqual(validate(d),d);
 });
+test("a session pauses across tabs and reloads, keeping the draft, timer and exposure evidence",()=>{
+ let ui=appHarness();
+ ui.beginSequence();
+ const original=ui.state().q.id,session=ui.state().active.id;
+ ui.click("data-rank","4");
+ ui.advance(800);
+ const writes=ui.writes();
+ ui.click("data-view","practice");
+ assert.deepEqual(ui.writes(),writes);
+ assert.equal(ui.state().paused,false);
+ ui.click("data-view","deck");
+ assert.equal(ui.state().view,"deck");
+ assert.equal(ui.state().paused,true);
+ assert.equal(ui.state().q.id,original);
+ assert.equal(ui.state().q.exposed,true); // Card 1 is visible in Deck.
+ assert.equal(ui.saved().sessions.at(-1).endedAt,null);
+ ui.advance(30*60000);
+ ui.click("data-view","progress");
+ assert.equal(ui.state().sessionElapsed,800);
+ assert.equal(ui.key("C"),false);
+ assert.equal(ui.saved().attempts.length,0);
+ ui=ui.reload(60000);
+ assert.equal(ui.state().view,"progress");
+ assert.equal(ui.state().active.id,session);
+ assert.equal(ui.state().q.input.rank,"4");
+ ui.click("data-view","practice");assert.equal(ui.state().paused,true);
+ ui.click("data-view","settings");
+ assert.ok(ui.app.innerHTML.includes("Resume session"));
+ ui.click("data-action","resume-session");
+ assert.equal(ui.state().view,"practice");assert.equal(ui.state().paused,false);
+ ui.advance(200);ui.click("data-suit","C");
+ const d=ui.saved();assert.equal(d.sessions.length,1);assert.equal(d.attempts.length,1);
+ assert.equal(d.attempts[0].id,original);assert.equal(d.attempts[0].elapsedMs,1000);
+ assert.equal(d.attempts[0].interrupted,true);assert.equal(d.attempts[0].recentExposure,true);
+ assert.equal(ui.state().q.position,2);assert.deepEqual(validate(d),d);
+});
+
+test("an unfinished benchmark keeps its order and recorded first miss while visiting Progress",()=>{
+ const ui=appHarness();ui.click("data-practice-format","direct-recall");
+ ui.click("data-action","start-benchmark");
+ const session=ui.state().active.id;
+ for(let i=0;i<90;i++){ui.advance(100);answerCurrent(ui);}
+ const q=ui.state().q;
+ const wrong=q.position===1?2:1;
+ if(q.direction==="card-number"){
+  ui.click("data-digit",String(wrong));ui.click("data-action","recall-submit");
+ }else{
+  const [rank,suit]=STACK[wrong-1];ui.click("data-rank",rank);ui.click("data-suit",suit);
+ }
+ ui.click("data-view","progress");ui.advance(900000);
+ assert.equal(ui.click("data-practice-direction","number-card"),false);
+ ui.click("data-view","practice");ui.click("data-action","pause");
+ assert.equal(ui.state().q.id,q.id);assert.equal(ui.state().q.wrong,1);
+ for(let i=90;i<104;i++){ui.advance(100);answerCurrent(ui);}
+ const d=ui.saved();assert.equal(d.sessions.length,1);assert.equal(d.sessions[0].id,session);
+ assert.equal(d.attempts.length,104);assert.equal(d.attempts[90].firstCorrect,false);
+ assert.equal(d.sessions[0].benchmark.completed,true);assert.equal(d.sessions[0].benchmark.elapsedMs,10400);
+ assert.deepEqual(validate(d),d);
+});
+
+test("the matching practice recommendation has one start action and remembers the manual chooser",()=>{
+ let ui=appHarness();
+ const primaryCount=()=>(ui.app.innerHTML.match(/<button class="primary\b/g)??[]).length;
+ assert.equal(primaryCount(),1);assert.equal(ui.app.querySelector('[data-action="start-suggestion"]'),null);
+ assert.ok(ui.app.innerHTML.includes("Start 5-minute session"));
+ ui.click("data-minutes","3");assert.ok(ui.app.innerHTML.includes("Start 3-minute session"));
+ ui.toggle("exercise-options",true);ui=ui.reload();
+ assert.equal(ui.app.querySelector("#exercise-options").open,true);
+ ui.click("data-practice-type","sequence");assert.equal(primaryCount(),1);
+ assert.equal(ui.app.querySelector('[data-action="start-suggestion"]'),null);
+ assert.ok(ui.app.querySelector('[data-action="start-sequence"]'));
+ ui.toggle("exercise-options",false);assert.equal(ui.reload().app.querySelector("#exercise-options").open,false);
+});
+
+test("position mastery shows a current count for each format and sequence first tries use comparable timing",()=>{
+ const d=emptyData(),now=50*86400000;
+ for(const [format,dir] of [["direct-recall","card-number"],["direct-recall","number-card"],["multiple-choice","number-card"]] as const){
+  const id=format+dir,at=now-15*86400000;
+  d.sessions.push({id,startedAt:at,endedAt:at+10000,mode:dir,duration:60000,answerFormat:format});
+  for(let i=0;i<8;i++)d.attempts.push({id:id+i,sessionId:id,position:1,direction:dir,answerFormat:format,at:at+i*1000,firstCorrect:true,wrong:0,hint:false,revealed:false,elapsedMs:900,interrupted:false,recentExposure:false});
+ }
+ const ui=appHarness(d);ui.click("data-view","progress");ui.click("data-report-format","all");ui.click("data-stats-direction","card-number");
+ const html=ui.app.innerHTML;
+ assert.match(html,/data-automatic-format="direct-recall"><summary>\s*<strong>1<small> \/ 52/);
+ assert.match(html,/data-automatic-format="multiple-choice"><summary>\s*<strong>0<small> \/ 52/);
+ assert.match(html,/1 · Four of Clubs<\/th><td>Unseen<\/td><td>Automatic<\/td>/);
+ assert.ok(html.includes("No results in this view")); // Current mastery also uses earlier practice.
+ ui.click("data-view","deck");ui.beginSequence();
+ ui.advance(700);ui.cardAnswer();ui.click("data-action","finish");ui.click("data-action","summary-progress");
+ assert.ok(ui.app.innerHTML.includes("<strong>100%</strong><span>First-try accuracy</span>"));
+ assert.ok(ui.app.innerHTML.includes("<strong>—</strong><span>Median recall</span>"));
+ assert.ok(ui.app.innerHTML.includes("<strong>—</strong><span>Within 3s target</span>"));
+ assert.equal(ui.app.innerHTML.includes("Automatic both ways"),false);
+});
+
 test("main navigation keeps the same tab order and identifies the current page on every screen",()=>{
  const ui=appHarness();
  const views=["practice","progress","deck","settings"];
@@ -782,10 +881,19 @@ test('six/eight mapping drills persist their size and offer one-pass delayed rec
  ui=ui.reload(30*60000);assert.ok(ui.app.innerHTML.includes('Ready now'));ui.click('data-recheck',source.id);assert.equal(ui.state().active.focus.kind,'recheck');assert.equal(ui.state().active.focus.target,6);
  for(let i=0;i<6;i++){ui.advance(1000);answerCurrent(ui);}
  assert.ok(ui.dialogHtml().includes('Recheck complete'));assert.equal(ui.saved().sessions.at(-1).focus.recheckStage,'later');
+ assert.ok(ui.dialogHtml().includes('30-minute recheck'));
+ const freshCount=new Set(source.focus.mappings.map((m:{position:number})=>m.position)).size;
+ assert.ok(ui.dialogHtml().includes(`${freshCount} of ${freshCount} recalled on the first try without help. ${freshCount} within the 3s target.`));
+ assert.equal(ui.saved().sessions.at(-1).focus.targetSeconds,3);
  ui.click('data-action','summary-progress');ui.click('data-view','practice');assert.ok(ui.app.innerHTML.includes('Next-day'));
  ui=ui.reload(24*3600000);ui.click('data-recheck',source.id);for(let i=0;i<6;i++){ui.advance(1000);answerCurrent(ui);}
  assert.equal(ui.saved().sessions.at(-1).focus.recheckStage,'next-day');assert.deepEqual(validate(ui.saved()),ui.saved());
- ui.click('data-action','summary-progress');ui.click('data-view','practice');ui.click('data-focus-size','8');assert.ok(ui.app.innerHTML.includes('Drill weakest 8'));
+ assert.ok(ui.dialogHtml().includes('Next-day recheck'));
+ const checkId=ui.saved().sessions.at(-1).id;
+ ui.click('data-action','summary-practice');ui.click('data-view','settings');ui.choose('speed','5');ui.click('data-view','progress');
+ ui.click('data-session',checkId);assert.ok(ui.dialogHtml().includes(`${freshCount} within the 3s target.`));
+ ui.document.querySelector('dialog').close();ui.click('data-view','practice');
+ ui.click('data-focus-size','8');assert.ok(ui.app.innerHTML.includes('Drill weakest 8'));
 });
 test('Settings exposes a complete plain-English learning guide',()=>{
  const ui=appHarness();ui.click('data-view','settings');ui.click('data-action','learning-guide');
@@ -818,6 +926,21 @@ test('an immediately repeated six-mapping drill shows practice results without c
  assert.ok(ui.app.innerHTML.includes('100%'));
  ui.click('data-session',session.id);assert.ok(ui.dialogHtml().includes('Practice median'));
 });
+test('older partial rechecks report only answered fresh prompts and identify the current speed target',()=>{
+ const d=emptyData(),now=50*86400000;
+ const mappings=[1,2,3].map(position=>({position,direction:"number-card" as const}));
+ d.sessions.push({id:"old-check",mode:"number-card",startedAt:now-50000,endedAt:now,answerFormat:"multiple-choice",duration:0,
+  focus:{kind:"recheck",passes:1,sourceSessionId:"archived-source",recheckStage:"later",mappings,target:3,elapsedMs:4000,completed:false}});
+ for(const [i,position] of [1,2].entries())d.attempts.push({id:"answer"+i,sessionId:"old-check",direction:"number-card",position,at:now-4000+i*1000,
+  elapsedMs:1000,firstCorrect:true,wrong:0,hint:false,revealed:false,interrupted:false,recentExposure:i===1});
+ const ui=appHarness(validate(d));ui.click("data-view","progress");ui.click("data-session","old-check");
+ assert.ok(ui.dialogHtml().includes("Recheck ended"));
+ assert.ok(ui.dialogHtml().includes("2/3 answers"));
+ assert.ok(ui.dialogHtml().includes("1 of 1 recalled on the first try without help. 1 within your current 3s target."));
+ assert.ok(ui.dialogHtml().includes("1 recently seen answer excluded"));
+ assert.deepEqual(ui.saved(),d);
+});
+
 test('recheck entries identify remaining mapping counts, source drills and additional checks',()=>{
  const d=focusSeed(),now=50*86400000;
  for(const [i,positions] of [[0,[1,2,3]],[1,[1,2]],[2,[4]],[3,[5]]] as const){
@@ -902,6 +1025,8 @@ test('Practice owns weakest drills above rechecks, keeps its own scope and launc
  const ui=appHarness(d);ui.click('data-view','progress');assert.equal(ui.app.innerHTML.includes('aria-label="Drill weakest"'),false);
  ui.click('data-stats-direction','number-card');ui.click('data-stats-period','7');ui.click('data-view','practice');
  assert.ok(ui.app.innerHTML.includes('Strengthen your weakest 1'));assert.ok(ui.app.innerHTML.includes('data-action="start"'));
+ assert.equal((ui.app.innerHTML.match(/<button class="primary\b/g)??[]).length,1);
+ assert.ok(ui.app.innerHTML.includes('Choose another exercise'));
  ui.click('data-action','start-suggestion');assert.equal(ui.state().active.focus.target,3);assert.equal(ui.state().active.answerFormat,'direct-recall');
  for(let i=0;i<3;i++){ui.advance(1000);answerCurrent(ui);}
  ui.click('data-action','summary-practice');

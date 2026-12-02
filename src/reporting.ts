@@ -16,6 +16,20 @@ export function sessionTrend(sessions: Session[], attempts: Attempt[], limit = 2
 export const TREND_MIN_ANSWERS = 20;
 export const TREND_MIN_MAPPINGS = 10;
 export const TREND_MIN_TIMED = 5;
+
+/** Current position mastery uses retained evidence in one format, regardless of report dates. */
+export function automaticCoverage(attempts:Attempt[],format:AnswerFormat,target:number,now=Date.now()) {
+  const byPosition=STACK.map(():Attempt[]=>[]);
+  for(const attempt of attempts){
+    if(!isSequence(attempt.direction) && formatOf(attempt)===format)byPosition[attempt.position-1].push(attempt);
+  }
+  const cards=byPosition.map((evidence,index)=>{
+    const position=index+1;
+    return {position,cardNumber:mappingModel(evidence,position,"card-number",target,now).category,
+      numberCard:mappingModel(evidence,position,"number-card",target,now).category};
+  });
+  return {cards,automatic:cards.filter(c=>c.cardNumber==="Automatic" && c.numberCard==="Automatic").length};
+}
 /** Whole-day general-practice totals, with no cap on included answers.
  * Call with evidence already scoped to the selected report window/direction.
  * Each format remains a separate series; focused drills never enter the window.

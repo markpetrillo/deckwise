@@ -1,7 +1,7 @@
 import {test} from "node:test";
 import assert from "node:assert/strict";
 import {emptyData,validate,deleteSession,restoreSession,sequenceResult,type Attempt,type Session,type Direction,type AnswerFormat,mappingModel,summary} from "../src/core";
-import {weakestMappings,focusPrompt,drillSummary} from "../src/focus";
+import {weakestMappings,weakestDrillOrder,focusPrompt,drillSummary,recheckOutcome} from "../src/focus";
 import {sequenceRuns} from "../src/reporting";
 const now=50*86400000;
 function answer(position:number,direction:Direction="number-card",format:AnswerFormat="direct-recall",correct=true,ms=1000):Attempt {
@@ -16,7 +16,61 @@ test("weakest five isolate formats and directions and exclude unobserved mapping
  assert.deepEqual(weakestMappings(attempts,["number-card"],"multiple-choice",3,now).map(p=>p.position),[5]);
  assert.deepEqual(weakestMappings([],["number-card"],"direct-recall",3,now),[]);
 });
-test("focused mapping cycles preserve separate skills and give all five three spaced turns",()=>{
+test("new weakest plans shuffle each round, enforce repeat spacing and reproduce the saved questions",()=>{
+ for(let size=1;size<=8;size++){
+  for(let seed=1;seed<=25;seed++){
+   let state=seed;
+   const random=()=>{state=(Math.imul(state,1664525)+1013904223)>>>0;return state/4294967296;};
+   const order=weakestDrillOrder(size,random);
+   const mappings=Array.from({length:size},(_,i)=>({position:i+1,direction:"number-card" as const}));
+   const plan={mappings,order,target:size*3,elapsedMs:0,completed:false};
+   assert.equal(order.length,plan.target);
+   for(let i=0;i<order.length;i++){
+    assert.equal(focusPrompt(plan,i),mappings[order[i]]);
+    const gap=Math.min(3,Math.floor(size/2));
+    assert.ok(!order.slice(Math.max(0,i-gap),i).includes(order[i]));
+    if(i%size===0){
+     assert.equal(new Set(order.slice(i,i+size)).size,size);
+     if(i>0 && size>=3)assert.notEqual(order[i],order[i-size]);
+    }
+   }
+  }
+ }
+});
+test("a shuffled plan and its attempt order survive backup, deletion and restore",()=>{
+ const d=emptyData();
+ const mappings=[1,2,3].map(position=>({position,direction:"number-card" as const}));
+ const order=weakestDrillOrder(3,()=>0.3);
+ d.sessions=[{id:"history",startedAt:now-1000,endedAt:now,mode:"number-card",duration:0,answerFormat:"direct-recall",
+   focus:{kind:"weakest",mappings,order,target:9,completed:true,elapsedMs:1000}}];
+ d.attempts=order.map((choice,i)=>({...answer(mappings[choice].position),id:"a"+i}));
+ assert.deepEqual(validate(d),d);
+ assert.equal(deleteSession(d,"history"),true);assert.deepEqual(validate(d),d);
+ assert.equal(restoreSession(d,"history"),true);assert.deepEqual(validate(d),d);
+ for(const change of [
+  (x:typeof d)=>x.sessions[0].focus!.order!.pop(),
+  (x:typeof d)=>x.sessions[0].focus!.order![1]=x.sessions[0].focus!.order![0],
+  (x:typeof d)=>x.sessions[0].focus!.order![0]=99,
+  (x:typeof d)=>x.attempts[0].position=x.attempts[1].position,
+  (x:typeof d)=>x.attempts.pop()
+ ]){
+  const bad=structuredClone(d);change(bad);assert.throws(()=>validate(bad));
+ }
+});
+test("delayed recheck counts distinguish independent recall, timing eligibility and untested mappings",()=>{
+ const attempts=[
+  answer(1),{...answer(2),elapsedMs:3000},{...answer(3),elapsedMs:3001},
+  {...answer(4),interrupted:true},{...answer(5),elapsedMs:121000},
+  {...answer(6),hint:true},{...answer(7),firstCorrect:false,revealed:true},
+  {...answer(8),firstCorrect:false,finalResult:"corrected" as const},
+  {...answer(9),recentExposure:true}
+ ];
+ const original=structuredClone(attempts);
+ assert.deepEqual(recheckOutcome(attempts,3),{tested:8,recalled:5,timed:3,withinTarget:2,recent:1});
+ assert.deepEqual(recheckOutcome([],3),{tested:0,recalled:0,timed:0,withinTarget:0,recent:0});
+ assert.deepEqual(attempts,original);
+});
+test("legacy focused mapping cycles preserve separate skills and give all five three spaced turns",()=>{
  const mappings=Array.from({length:5},(_,i)=>({position:i+1,direction:"card-number" as const}));
  const plan={mappings,target:15,elapsedMs:0,completed:false};
  const sequence=Array.from({length:15},(_,i)=>focusPrompt(plan,i));

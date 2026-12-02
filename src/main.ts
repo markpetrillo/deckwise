@@ -12,6 +12,7 @@ import {
   choices,
   choose,
   updateAttempt,
+  independent,
   timingEligible,
   recentlyExposed,
   mappingModel,
@@ -38,12 +39,12 @@ import {
 import { emptyRecallInput, editRecallInput, recallPosition, recallDisplay, type RecallInput, type RecallAction } from "./recall";
 import { cardImage, numberCard } from "./cards";
 import {UI_STORE, loadUiState, type UiState, type QuestionState, type View, type ReportFilter} from "./ui-state";
-import {weakestMappings,focusPrompt,drillSummary} from "./focus";
+import {weakestMappings,weakestDrillOrder,focusPrompt,drillSummary,recheckOutcome} from "./focus";
 import {rechecks,benchmarkMappings,confusionPairs,benchmarkResult} from "./learning";
 import {learningGuide} from "./learning-guide";
-import {practiceRecommendation} from "./guidance";
+import {practiceRecommendation,type Recommendation} from "./guidance";
 import { uiIcon } from "./icons";
-import { progressTrend, directionComparison, reportEvidence, cardRanking, mappingInsights, type CardSort, sequenceRuns } from "./reporting";
+import { progressTrend, directionComparison, reportEvidence, cardRanking, mappingInsights, automaticCoverage, type CardSort, sequenceRuns } from "./reporting";
 const app = document.querySelector<HTMLDivElement>("#app")!;
 const STORE = "deckwise.v1";
 let storageProblem = "";
@@ -68,6 +69,8 @@ let view: View = restoredUi.view,
 let cardSort: CardSort = restoredUi.cardSort;
 let trendPeriod=restoredUi.trendPeriod;
 let focusBothDirections=restoredUi.focusBothDirections;
+let exercisesExpanded=restoredUi.exercisesExpanded;
+let displayedSuggestion:Recommendation|null=null;
 let reportFormat: AnswerFormat | "all" = restoredUi.reportFormat;
 let sequenceReportFormat: AnswerFormat | "all" = restoredUi.sequenceReportFormat;
 let positionFilter = restoredUi.positionFilter, sequenceFilter = restoredUi.sequenceFilter;
@@ -136,7 +139,6 @@ if (restoredUi.resume && !storageProblem) {
   sequenceSource = resume.source;
   recent = resume.recent;
   for (const [p,at] of resume.exposures) lastExposure.set(p,Math.max(lastExposure.get(p) ?? 0,at));
-  view = "practice";
   practiceType=isSequence(active.mode)?"sequence":"position";
   paused = true;
 }
@@ -149,7 +151,7 @@ function saveUi() {
   else positionFilter = filter as typeof positionFilter;
   const state: UiState = {version:1,view,deckMode,deckIndex,filter:filter as ReportFilter,
     positionFilter,sequenceFilter,sequenceDirection,sequenceStart,reportFormat,sequenceReportFormat,
-    cardSort,trendPeriod,focusBothDirections,historyLimit,practiceType,cardsExpanded,historyExpanded,scrollY:Math.max(0,window.scrollY || 0),
+    cardSort,trendPeriod,focusBothDirections,exercisesExpanded,historyLimit,practiceType,cardsExpanded,historyExpanded,scrollY:Math.max(0,window.scrollY || 0),
     ...(active && q && !storageConflict && !storageProblem ? {resume:{sessionId:active.id,elapsed:sessionElapsed,
       question:q,source:sequenceSource,recent:recent.slice(-10000),exposures:[...lastExposure],savedAt:Date.now()}} : {})};
   // The active question belongs to this tab; only ordinary UI preferences are
@@ -166,6 +168,10 @@ window.addEventListener("pagehide",checkpointBeforeLeave);
 window.addEventListener("beforeunload",checkpointBeforeLeave);
 
 function chrome(body: string) {
+  if(active && view!=="practice"){
+    const label=active.benchmark?"Benchmark":active.focus?.kind==="recheck"?"Recheck":active.focus?"Drill":active.runTarget?"Sequence run":"Practice";
+    body=`<aside class="paused-session"><span>${label} paused</span><button class="secondary" data-action="resume-session" ${storageConflict?"disabled":""}>Resume session</button></aside>`+body;
+  }
   app.innerHTML = `<div class="shell"><header class="header"><a href="#" class="brand" data-action="home"><img class="brand-mark" src="/brand-mark.svg" alt="" width="28" height="40"/>deckwise<span class="brand-dot">.</span></a></header>${storageProblem ? `<div class="warning" role="alert">${esc(storageProblem)} <button data-action="export">Export backup</button></div>` : ""}<main>${body}</main><nav class="nav" aria-label="Main navigation">${[
     ["practice", "Practice"],
     ["progress", "Progress"],
@@ -183,10 +189,12 @@ function render() {
   galleryObserver?.disconnect();
   galleryObserver = null;
   deckExposureObserver?.disconnect();deckExposureObserver=null;
-  if (active) practice();
-  else if (view === "practice") practice();
+  if (view === "practice") practice();
   else if (view === "deck") deck();
-  else if (view === "progress") progress();
+  else if (view === "progress") {
+    progress();
+    if(active)observeBrowsingExposure();
+  }
   else settings();
   saveUi();
 }
@@ -195,30 +203,45 @@ function selector(options: readonly (readonly [string,string])[], value:string, 
 }
 function practiceMode():Mode{return practiceType==="sequence"?sequenceDirection:data.settings.mode;}
 function practiceFormat():AnswerFormat{return practiceType==="sequence"?data.settings.sequenceAnswerFormat??"multiple-choice":formatOf(data.settings);}
-function suggestedPractice() {
- const r=practiceRecommendation(data,practiceMode(),practiceFormat());
- return `<section class="suggested-practice" aria-label="Suggested next"><h2>Suggested next</h2><strong>${esc(r.title)}</strong><p>${esc(r.reason)}</p><small>${modeName(r.mode)} · ${formatName(r.format)} · optional</small><button class="primary" data-action="start-suggestion" ${storageProblem?"disabled":""}>${esc(r.button)}</button></section>`;
-}
 function startSuggestedPractice() {
- const r=practiceRecommendation(data,practiceMode(),practiceFormat());
+ const r=displayedSuggestion;
+ if(!r || active || storageProblem)return;
  if(r.kind==="recheck"){
   const check=rechecks(data).find(c=>c.sourceId===r.sourceId&&c.stage===r.stage&&c.ready);
   if(check)startPlannedFocus(check.mappings,check.format,{kind:"recheck",passes:1,sourceSessionId:check.sourceId,recheckStage:check.stage});
+  else render();
  }else if(r.kind==="weakest"||r.kind==="confusion")startPlannedFocus(r.mappings!,r.format,{kind:r.kind});
  else if(r.kind==="benchmark")start(r.mode,1,undefined,r.format,undefined,benchmarkMappings(r.mode));
- else if(r.kind==="sequence"){sequenceDirection=r.mode as SequenceDirection;startSequence();}
- else {data.settings.mode=r.mode;start(r.mode,1,undefined,r.format);}
+ else if(r.kind==="sequence")startSequence(r.mode as SequenceDirection);
+ else start(r.mode,1,undefined,r.format);
 }
 function practiceSetup() {
- const type=`<section class="selection-panel">${selector([["position","Position practice"],["sequence","Sequence quiz"]],practiceType,"practice-type","Quiz type")}</section>`;
- const guidance=suggestedPractice();
- if(practiceType==="sequence") {
-  chrome(`${type}${guidance}<section class="selection-panel practice-home"><h2 class="exercise-heading">Sequence run</h2>${selector([["sequence-forward","Forward"],["sequence-backward","Backward"]],sequenceDirection,"sequence-direction","Sequence direction")}${formatToggle(data.settings.sequenceAnswerFormat??"multiple-choice","sequence")}${selector([["beginning","From "+(sequenceDirection==="sequence-forward"?"first card":"last card")],["random","Random start"]],sequenceStart,"sequence-start","Starting position")}<button class="primary start" data-action="start-sequence" ${storageProblem?"disabled":""}>Start 52-card run</button></section>${needsWork()}${practiceRechecks()}`);
-  return;
- }
- const format=formatOf(data.settings);
- const due=STACK.reduce((n,_,i)=>n+(["card-number","number-card"] as const).filter(dir=>(data.settings.mode==="mixed"||dir===data.settings.mode)&&(data.memory[key(i+1,dir,format)]?.due??Infinity)<=Date.now()).length,0);
- chrome(`${type}${guidance}<section class="selection-panel practice-home"><h2 class="exercise-heading">Adaptive practice</h2>${selector([["mixed","Mixed"],["card-number","Card → number"],["number-card","Number → card"]],data.settings.mode,"mode","Practice direction")}${formatToggle(format,"practice")}${selector([["1","1 min"],["3","3 min"],["5","5 min"],["10","10 min"]],String(data.settings.minutes),"minutes","Session length")}<button class="primary start" data-action="start" ${storageProblem?"disabled":""}>Start ${data.settings.minutes}-minute session</button>${due?`<span class="quiet-count">${due} due</span>`:""}</section>${needsWork()}${practiceRechecks()}<section class="selection-panel benchmark-panel"><h2 class="exercise-heading">Benchmark</h2><p>A full-coverage baseline or progress check. Every card once ${data.settings.mode==="mixed"?"in each direction":"in the selected direction"}, with no adaptive repeats or time limit.</p><button class="secondary benchmark-start" data-action="start-benchmark" ${storageProblem?"disabled":""}>Benchmark · ${data.settings.mode==="mixed"?104:52} prompts</button><details><summary>How it works</summary><p>Mixed checks all 104 card/direction mappings. A card’s opposite direction appears 52 prompts later. Normal first-answer, hint and reveal rules apply. Compare completed benchmarks in Progress using the same direction and answer format.</p></details></section>`);
+ const sequence=practiceType==="sequence",mode=practiceMode(),format=practiceFormat();
+ const suggestion=practiceRecommendation(data,mode,format);
+ displayedSuggestion=suggestion;
+ const matches=suggestion.kind===(sequence?"sequence":"practice") && suggestion.mode===mode && suggestion.format===format;
+ const family=selector([["position","Position practice"],["sequence","Sequence quiz"]],practiceType,"practice-type","Quiz type");
+ const controls=sequence
+   ? selector([["sequence-forward","Forward"],["sequence-backward","Backward"]],sequenceDirection,"sequence-direction","Sequence direction")
+     +formatToggle(format,"sequence")
+     +selector([["beginning","From "+(sequenceDirection==="sequence-forward"?"first card":"last card")],["random","Random start"]],sequenceStart,"sequence-start","Starting position")
+   : selector([["mixed","Mixed"],["card-number","Card → number"],["number-card","Number → card"]],mode,"mode","Practice direction")
+     +formatToggle(format,"practice")
+     +selector([["1","1 min"],["3","3 min"],["5","5 min"],["10","10 min"]],String(data.settings.minutes),"minutes","Session length");
+ const ordinaryLabel=sequence?"Start 52-card run":`Start ${data.settings.minutes}-minute session`;
+ const ordinaryAction=sequence?"start-sequence":"start";
+ const runButton=(action:string,label:string,primary:boolean)=>`<button class="${primary?"primary":"secondary"} start" data-action="${action}" ${storageProblem?"disabled":""}>${esc(label)}</button>`;
+ const due=sequence?0:STACK.reduce((count,_,i)=>count+(["card-number","number-card"] as const).filter(dir=>(mode==="mixed"||dir===mode)&&(data.memory[key(i+1,dir,format)]?.due??Infinity)<=Date.now()).length,0);
+ const dueNote=due?`<span class="quiet-count">${due} due</span>`:"";
+ const recommendedLabel=suggestion.kind==="practice"?`Start ${data.settings.minutes}-minute session`:suggestion.button;
+ const suggested=`<section class="suggested-practice selection-panel" aria-label="Suggested next">
+   <h2>Suggested next</h2><strong>${esc(suggestion.title)}</strong><p>${esc(suggestion.reason)}</p>
+   ${matches?controls:`<small>${modeName(suggestion.mode)} · ${formatName(suggestion.format)}</small>`}
+   ${matches?runButton(ordinaryAction,ordinaryLabel,true)+dueNote:runButton("start-suggestion",recommendedLabel,true)}
+ </section>`;
+ const manual=matches?"":`<section class="selection-panel practice-home"><h2 class="exercise-heading">${sequence?"Sequence run":"Adaptive practice"}</h2>${controls}${runButton(ordinaryAction,ordinaryLabel,false)}${dueNote}</section>`;
+ const benchmark=sequence?"":`<section class="selection-panel benchmark-panel"><h2 class="exercise-heading">Benchmark</h2><p>Every card once ${mode==="mixed"?"in each direction":"in the selected direction"}, with no adaptive repeats or time limit.</p><button class="secondary benchmark-start" data-action="start-benchmark" ${storageProblem?"disabled":""}>Benchmark · ${mode==="mixed"?104:52} prompts</button><details><summary>How it works</summary><p>Mixed checks all 104 card/direction mappings. A card’s opposite direction appears 52 prompts later. Normal first-answer, hint and reveal rules apply. Compare completed benchmarks in Progress using the same direction and answer format.</p></details></section>`;
+ chrome(`<section class="selection-panel">${family}</section>${suggested}<details id="exercise-options" data-disclosure="exercises" class="exercise-options" ${exercisesExpanded?"open":""}><summary>Choose another exercise</summary>${manual}${needsWork()}${practiceRechecks()}${benchmark}</details>`);
 }
 function practice() {
   if(!active){practiceSetup();return;}
@@ -305,11 +328,12 @@ function submitRecall() {
 }
 
 function newQuestion() {
- const answered=data.attempts.filter(a=>a.sessionId===active?.id).length;
- if(active&&q?.done&&sessionTarget(active)!==undefined&&answered>=sessionTarget(active)!){finish(true);return;}
- if(active&&isSequence(active.mode)&&q)sequenceSource=q.position;
- const focused=active?.focus?focusPrompt(active.focus,answered):active?.benchmark?.mappings[answered]??null;
- const direction:Direction=focused?.direction??(active&&isSequence(active.mode)?active.mode as SequenceDirection:data.settings.mode==="mixed"?mixedDirection(data.attempts.filter(a=>a.sessionId===active?.id)):data.settings.mode);
+ if(!active)return;
+ const answered=data.attempts.filter(a=>a.sessionId===active!.id).length;
+ if(q?.done&&sessionTarget(active)!==undefined&&answered>=sessionTarget(active)!){finish(true);return;}
+ if(isSequence(active.mode)&&q)sequenceSource=q.position;
+ const focused=active.focus?focusPrompt(active.focus,answered):active.benchmark?.mappings[answered];
+ const direction:Direction=focused?.direction??(active.mode==="mixed"?mixedDirection(data.attempts.filter(a=>a.sessionId===active!.id)):active.mode);
  const position=focused?.position??(isSequence(direction)?sequenceSource===0?active!.startPosition!:sequenceNeighbor(sequenceSource,direction as SequenceDirection):choose(data,direction,recent,Date.now(),Math.random,formatOf(active!)));
  if(focused&&isSequence(direction)){
   const opposite=direction==="sequence-forward"?"sequence-backward":"sequence-forward";
@@ -341,14 +365,15 @@ function newQuestion() {
   lastTick = performance.now();
   render();
 }
-function startSequence() {
-  if (storageProblem) return;
-  const startPosition = sequenceStart === "random" ? 1 + Math.floor(Math.random() * 52) : sequenceDirection === "sequence-forward" ? 1 : 52;
+function startSequence(direction=sequenceDirection) {
+  if (active || storageProblem) return;
+  const startPosition = sequenceStart === "random" ? 1 + Math.floor(Math.random() * 52) : direction === "sequence-forward" ? 1 : 52;
   sequenceSource = 0;
-  start(sequenceDirection, startPosition);
+  start(direction, startPosition);
 }
 function start(mode: Mode = data.settings.mode, startPosition = 1, focus?:FocusMapping[], answerFormat?:AnswerFormat, details?:Pick<FocusPlan,"kind"|"passes"|"sourceSessionId"|"recheckStage">, benchmark?:FocusMapping[]) {
-  if (storageProblem) return;
+  if (active || storageProblem) return;
+  window.scrollTo(0,0);
   view="practice";practiceType=isSequence(mode)?"sequence":"position";
   active = {
     id: crypto.randomUUID(),
@@ -357,7 +382,9 @@ function start(mode: Mode = data.settings.mode, startPosition = 1, focus?:FocusM
     mode,
     answerFormat: answerFormat??(isSequence(mode) ? data.settings.sequenceAnswerFormat ?? "multiple-choice" : formatOf(data.settings)),
     duration: focus||benchmark||isSequence(mode) ? 0 : data.settings.minutes * 60000,
-    ...(focus?{focus:{mappings:focus,target:focus.length*(details?.passes??3),elapsedMs:0,completed:false,...details}}:benchmark?{benchmark:{mappings:benchmark,elapsedMs:0,completed:false}}:isSequence(mode) ? {runTarget:52, startPosition, elapsedMs:0, completed:false} : {}),
+    ...(focus?{focus:{mappings:focus,target:focus.length*(details?.passes??3),elapsedMs:0,completed:false,...details,
+      ...(details?.kind==="weakest"?{order:weakestDrillOrder(focus.length)}:{}),
+      ...(details?.kind==="recheck"?{targetSeconds:data.settings.speedTarget}:{})}}:benchmark?{benchmark:{mappings:benchmark,elapsedMs:0,completed:false}}:isSequence(mode) ? {runTarget:52, startPosition, elapsedMs:0, completed:false} : {}),
   };
   data.sessions.push(active);
   sessionElapsed = 0;
@@ -435,11 +462,38 @@ function reveal() {
   lastExposure.set(q.position, Date.now());
   render();
 }
+function retentionFeedback(session:Session,attempts:Attempt[]) {
+ const plan=session.focus!;
+ const target=plan.targetSeconds??data.settings.speedTarget;
+ const result=recheckOutcome(attempts,target);
+ const stage=plan.recheckStage==="next-day"?"Next-day recheck":"30-minute recheck";
+ const targetLabel=plan.targetSeconds===undefined?`your current ${target}s target`:`the ${target}s target`;
+ const timing=result.timed?`${result.withinTarget} within ${targetLabel}.`:"No eligible recall times.";
+ const recall=result.tested?`${result.recalled} of ${result.tested} recalled on the first try without help. ${timing}`
+   :attempts.length?"All answered prompts were recently seen. Fresh recall is still unmeasured.":"No prompts answered.";
+ const notes:string[]=[];
+ if(result.tested && result.recent)notes.push(`${result.recent} recently seen ${result.recent===1?"answer":"answers"} excluded`);
+ if(result.recalled>result.timed)notes.push(`${result.recalled-result.timed} ${result.recalled-result.timed===1?"recall":"recalls"} without eligible timing`);
+ return `<section class="retention-feedback"><h3>${stage}</h3><p>${recall}</p>${notes.length?`<small>${notes.join(" · ")}</small>`:""}</section>`;
+}
 function drillResults(session:Session,attempts:Attempt[]) {
  const focus=session.focus!,{practice,independent}=drillSummary(attempts);
  const rounds=focus.passes??3;
- const title=focus.kind==="recheck"?focus.completed?"Recheck complete":"Recheck ended":focus.completed?"Drill complete":"Drill ended";
- return `<h2>${title}</h2><p>${attempts.length}/${focus.target} answers · ${focus.mappings.length} mappings · ${rounds} ${rounds===1?"round":"rounds"}<br/>${formatName(formatOf(session))} · ${runTime(focus.elapsedMs)}</p><div class="summary-grid"><div><strong>${practice.eligibleTotal?practice.accuracy.toFixed(0)+"%":"—"}</strong><span>First-try accuracy</span></div><div><strong>${fmtTime(practice.medianMs)}</strong><span>Practice median</span></div><div><strong>${practice.wrong}</strong><span>First misses</span></div><div><strong>${isSequence(session.mode)?runTime(focus.elapsedMs+attempts.reduce((n,a)=>n+a.wrong+(a.revealed?1:0),0)*5000):practice.hints}</strong><span>${isSequence(session.mode)?"Scored time":"Hints"}</span></div></div><p class="drill-evidence">${independent.eligibleTotal} independent samples · ${independent.recent} recently seen</p><p class="footnote">Practice results include repeats. First-try accuracy needs no hints or reveals; mastery uses fresh recall. Timing still excludes interruptions.</p>`;
+ const recheck=focus.kind==="recheck";
+ const title=recheck?focus.completed?"Recheck complete":"Recheck ended":focus.completed?"Drill complete":"Drill ended";
+ const sequence=isSequence(session.mode);
+ const lastMetric=sequence?runTime(focus.elapsedMs+attempts.reduce((n,a)=>n+a.wrong+(a.revealed?1:0),0)*5000):practice.hints;
+ const metrics=`<div class="summary-grid">
+   <div><strong>${practice.eligibleTotal?practice.accuracy.toFixed(0)+"%":"—"}</strong><span>First-try accuracy</span></div>
+   <div><strong>${fmtTime(practice.medianMs)}</strong><span>Practice median</span></div>
+   <div><strong>${practice.wrong}</strong><span>First misses</span></div>
+   <div><strong>${lastMetric}</strong><span>${sequence?"Scored time":"Hints"}</span></div>
+ </div><p class="drill-evidence">${independent.eligibleTotal} independent samples · ${independent.recent} recently seen</p>
+ <p class="footnote">Practice results include repeats. First-try accuracy needs no hints or reveals. Timing excludes interruptions.</p>`;
+ const feedback=recheck
+   ? retentionFeedback(session,attempts)+`<details class="recheck-breakdown"><summary>All answers in this recheck</summary>${metrics}</details>`
+   : metrics;
+ return `<h2>${title}</h2><p class="drill-meta">${attempts.length}/${focus.target} answers · ${focus.mappings.length} ${focus.mappings.length===1?"mapping":"mappings"} · ${rounds} ${rounds===1?"round":"rounds"}<br/>${formatName(formatOf(session))} · ${runTime(focus.elapsedMs)}</p>${feedback}`;
 }
 function sessionNextActions(){return `<div class="dialog-actions"><button class="primary" data-action="summary-practice">Continue practice →</button><button class="secondary" data-action="summary-progress">View progress</button></div>`;}
 function finish(completed = false) {
@@ -493,7 +547,7 @@ function tick() {
 }
 setInterval(() => {
   tick();
-  if (!active) return;
+  if (!active || paused) return;
   if (sessionTarget(active)===undefined && sessionElapsed >= active.duration) {
     finish();
     return;
@@ -543,7 +597,7 @@ function deck() {
   const tabs=selector([["browse","Cards"],["ribbon","Ribbon"],["grid","Grid"]],deckMode,"deck-mode","Deck view");
   if(deckMode==="grid") {
     chrome(`<section class="selection-panel">${tabs}</section><div class="deck-grid" aria-label="Mnemonica deck">${STACK.map((_,i)=>`<button data-browse-position="${i+1}" data-exposure-position="${i+1}" class="deck-grid-card ${i===deckIndex?"selected":""}" aria-label="Position ${i+1}, ${cardName(i+1)}"><span>${i+1}</span>${cardImage(i+1)}</button>`).join("")}</div>`);
-    observeDeckExposure();
+    observeBrowsingExposure();
     return;
   }
   chrome(`<section class="selection-panel">${tabs}</section><div class="gallery ${deckMode==="ribbon"?"gallery-ribbon":""}" tabindex="0" aria-label="Mnemonica deck, swipe or use arrow keys">${STACK.map((_,i)=>`<article class="gallery-slide" data-exposure-position="${i+1}" aria-label="Position ${i+1}, ${cardName(i+1)}"><div class="position-pill">${i+1}<span> / 52</span></div><div class="gallery-card">${cardImage(i+1)}</div></article>`).join("")}</div><div class="gallery-controls"><button class="round" data-action="previous" aria-label="Previous card">${uiIcon("left")}</button><span id="deck-position">${deckIndex+1} of 52</span><button class="round" data-action="following" aria-label="Next card">${uiIcon("right")}</button></div><span id="jump-value" class="sr-only">${deckIndex+1}</span><input id="jump" type="range" min="1" max="52" value="${deckIndex+1}" aria-label="Jump to deck position"/>`);
@@ -559,23 +613,30 @@ function deck() {
     const step=galleryStep(gallery),padding=deckMode==="ribbon"?(gallery.clientWidth-step)/2:0;
     const first=Math.max(0,Math.floor((gallery.scrollLeft-padding)/step));
     const last=Math.min(51,Math.ceil((gallery.scrollLeft+gallery.clientWidth-padding)/step)-1);
-    for(let i=first;i<=last;i++)lastExposure.set(i+1,Date.now());
+    for(let i=first;i<=last;i++)noteBrowsingExposure(i+1);
     saveUi();
   },{passive:true});
-  lastExposure.set(deckIndex+1,Date.now());
+  noteBrowsingExposure(deckIndex+1);
   gallery.addEventListener("keydown",e=>{
     if(e.key==="ArrowRight"||e.key==="ArrowLeft"){e.preventDefault();goDeck(deckIndex+(e.key==="ArrowRight"?1:-1));}
   });
   galleryObserver=new ResizeObserver(()=>gallery.scrollTo({left:galleryStep(gallery)*deckIndex,behavior:"instant"}));
   galleryObserver.observe(gallery);
-  observeDeckExposure(gallery);
+  observeBrowsingExposure(gallery);
 }
-function observeDeckExposure(root:HTMLElement|null=null) {
+function noteBrowsingExposure(position:number) {
+  lastExposure.set(position,Date.now());
+  if(active && q && q.position===position && q.firstCorrect===null && !q.exposed){
+    q.exposed=true;
+    saveUi();
+  }
+}
+function observeBrowsingExposure(root:HTMLElement|null=null) {
   if(typeof IntersectionObserver==="undefined")return;
   deckExposureObserver=new IntersectionObserver(entries=>{
-    if(view!=="deck")return;
+    if(view!=="deck" && !(active && view==="progress"))return;
     for(const entry of entries)if(entry.isIntersecting&&entry.target.isConnected)
-      lastExposure.set(Number((entry.target as HTMLElement).dataset.exposurePosition),Date.now());
+      noteBrowsingExposure(Number((entry.target as HTMLElement).dataset.exposurePosition));
   },{root,threshold:0.6});
   app.querySelectorAll<HTMLElement>("[data-exposure-position]").forEach(el=>deckExposureObserver!.observe(el));
 }
@@ -668,7 +729,7 @@ function directionInsights() {
     cues.variableMappings ? `${cues.variableMappings} mappings have variable recall times.` : "";
   return `<section class="report-section direction-comparison"><div class="summary-grid direction-cards">${(["card-number","number-card"] as const).map(dir => {
     const s = dir === "card-number" ? comparison.card : comparison.number;
-    return `<div class="direction-card ${comparison.focus === dir ? "focus-direction" : ""}"><h3>${modeName(dir)}</h3><strong>${s.eligibleTotal ? s.accuracy.toFixed(0)+"%" : "—"}</strong><span>Independent accuracy</span><div class="direction-speed">${fmtTime(s.medianMs)}</div><span>Median recall</span><p class="muted compact">${s.eligibleTotal} eligible answers</p><button class="secondary" data-practice-direction="${dir}">Practice</button></div>`;
+    return `<div class="direction-card ${comparison.focus === dir ? "focus-direction" : ""}"><h3>${modeName(dir)}</h3><strong>${s.eligibleTotal ? s.accuracy.toFixed(0)+"%" : "—"}</strong><span>Independent accuracy</span><div class="direction-speed">${fmtTime(s.medianMs)}</div><span>Median recall</span><p class="muted compact">${s.eligibleTotal} eligible answers</p><button class="secondary" data-practice-direction="${dir}" ${active?"disabled":""}>Practice</button></div>`;
   }).join("")}</div>${comparison.reason!=="insufficient"?`<div class="practice-focus"><p>${note}</p>${subset?`<p>${subset}</p>`:""}</div>`:""}</section>`;
 }
 function weakestSet() {
@@ -678,17 +739,17 @@ function weakestSet() {
 }
 function needsWork() {
  const {format,mappings}=weakestSet();
- return `<section class="weakest-panel" aria-label="Drill weakest"><h2 class="exercise-heading">Drill weakest</h2>${practiceType==="sequence"?selector([["selected","Selected direction"],["both","Both directions"]],focusBothDirections?"both":"selected","focus-sequence-scope","Sequence drill directions"):""}${selector([["5","5"],["6","6"],["8","8"]],String(data.settings.focusSize??5),"focus-size","Drill size")}<p>${mappings.length?`${mappings.length} mappings · 3 rounds · ${formatName(format)}. Recent accuracy and recall speed choose the set. A mapping is one card in one direction.`:"Build some history in this direction and format first."}</p>${mappings.length?`<details><summary>View selected mappings (${mappings.length})</summary><div class="weakest-list">${mappings.map(m=>`<div class="weakest-row"><span><strong>${m.direction==="card-number"?cardName(m.position):"Position "+m.position}</strong><small>${modeName(m.direction)}</small></span><span><strong>${m.model.category}</strong><small>${fmtTime(m.model.recent.medianMs)}</small></span></div>`).join("")}</div></details><button class="primary" data-action="drill-weakest" ${storageProblem?"disabled":""}>Drill weakest ${mappings.length}</button><small class="exercise-note">Train now, then recheck after 30 minutes and the next day.</small>`:""}</section>`;
+ return `<section class="weakest-panel" aria-label="Drill weakest"><h2 class="exercise-heading">Drill weakest</h2>${practiceType==="sequence"?selector([["selected","Selected direction"],["both","Both directions"]],focusBothDirections?"both":"selected","focus-sequence-scope","Sequence drill directions"):""}${selector([["5","5"],["6","6"],["8","8"]],String(data.settings.focusSize??5),"focus-size","Drill size")}<p>${mappings.length?`${mappings.length} mappings · 3 rounds · ${formatName(format)}. Recent accuracy and recall speed choose the set. A mapping is one card in one direction.`:"Build some history in this direction and format first."}</p>${mappings.length?`<details><summary>View selected mappings (${mappings.length})</summary><div class="weakest-list">${mappings.map(m=>`<div class="weakest-row"><span><strong>${m.direction==="card-number"?cardName(m.position):"Position "+m.position}</strong><small>${modeName(m.direction)}</small></span><span><strong>${m.model.category}</strong><small>${fmtTime(m.model.recent.medianMs)}</small></span></div>`).join("")}</div></details><button class="secondary" data-action="drill-weakest" ${storageProblem?"disabled":""}>Drill weakest ${mappings.length}</button><small class="exercise-note">Train now, then recheck after 30 minutes and the next day.</small>`:""}</section>`;
 }
 function startPlannedFocus(focus:FocusMapping[],format:AnswerFormat,details?:Pick<FocusPlan,"kind"|"passes"|"sourceSessionId"|"recheckStage">) {
- if(!focus.length)return;
+ if(active || !focus.length || storageProblem)return;
  practiceType=isSequence(focus[0].direction)?"sequence":"position";
  const mode:Mode=practiceType==="sequence"?focus[0].direction:new Set(focus.map(m=>m.direction)).size>1?"mixed":focus[0].direction;
  if(practiceType==="sequence")data.settings.sequenceAnswerFormat=format;else data.settings.answerFormat=format;
  start(mode,1,focus,format,details);
 }
 function startFocus() {
- const {format,mappings}=weakestSet();startPlannedFocus(mappings.map(({position,direction})=>({position,direction})),format);
+ const {format,mappings}=weakestSet();startPlannedFocus(mappings.map(({position,direction})=>({position,direction})),format,{kind:"weakest"});
 }
 function practiceRechecks() {
  const format=practiceType==="sequence"?data.settings.sequenceAnswerFormat??"multiple-choice":formatOf(data.settings);
@@ -711,10 +772,10 @@ function selectedConfusions() {
 }
 function confusionsPanel() {
  const {format,pairs}=selectedConfusions();
- return `<details class="report-section confusion-panel"><summary>Confusions${pairs.length?" ("+pairs.length+")":""}</summary>${pairs.length?pairs.slice(0,3).map((p,i)=>`<div class="confusion-row"><span>${p.positions.map(position=>esc(p.direction==="card-number"?cardName(position):"Position "+position)).join(" ↔ ")}<small>${modeName(p.direction)} · ${p.count} wrong submissions · ${formatName(format)}</small></span><button class="secondary" data-confusion="${i}">Practice pair</button></div>`).join(""):'<p class="muted">New wrong answers will appear here. Earlier guesses were not recorded.</p>'}</details>`;
+ return `<details class="report-section confusion-panel"><summary>Confusions${pairs.length?" ("+pairs.length+")":""}</summary>${pairs.length?pairs.slice(0,3).map((p,i)=>`<div class="confusion-row"><span>${p.positions.map(position=>esc(p.direction==="card-number"?cardName(position):"Position "+position)).join(" ↔ ")}<small>${modeName(p.direction)} · ${p.count} wrong submissions · ${formatName(format)}</small></span><button class="secondary" data-confusion="${i}" ${active?"disabled":""}>Practice pair</button></div>`).join(""):'<p class="muted">New wrong answers will appear here. Earlier guesses were not recorded.</p>'}</details>`;
 }
 function benchmarkHistory(attempts:Attempt[]) {
- const ids=new Set(attempts.map(a=>a.sessionId)),sessions=data.sessions.filter(s=>s.benchmark&&ids.has(s.id)).slice(-10).reverse();
+ const ids=new Set(attempts.map(a=>a.sessionId)),sessions=data.sessions.filter(s=>s.endedAt!==null&&s.benchmark&&ids.has(s.id)).slice(-10).reverse();
  if(!sessions.length)return "";
  return `<details class="report-section"><summary>Benchmarks (${sessions.length})</summary><div class="table-wrap"><table><thead><tr><th>Benchmark</th><th>Accuracy</th><th>Median</th></tr></thead><tbody>${sessions.map(s=>{const stats=summary(attempts.filter(a=>a.sessionId===s.id)),r=benchmarkResult(s,data.attempts);return `<tr><td>${fmtDate(s.startedAt)}<small>${modeName(s.mode)} · ${formatName(formatOf(s))}<br/>${r.total}/${r.target} · ${r.complete?"complete":"partial"}<br/>${stats.eligibleTotal} eligible · ${stats.timedCount} timed</small></td><td>${stats.eligibleTotal?stats.accuracy.toFixed(0)+"%":"—"}</td><td>${fmtTime(stats.medianMs)}</td></tr>`;}).join("")}</tbody></table></div></details>`;
 }
@@ -727,27 +788,42 @@ function sessionLabel(s:Session,count:number) {
 function perCardResults(attempts:Attempt[]) {
  const sequence=filter.startsWith("sequence");
  const rows=sequence?STACK.map((_,i)=>({position:i+1,stats:summary(attempts.filter(a=>a.position===i+1)),weakest:null})):cardRanking(attempts,filter as "all"|"card-number"|"number-card",data.settings.speedTarget,cardSort);
- return `<details id="all-cards" data-disclosure="cards" class="report-section" ${cardsExpanded?"open":""}><summary>All 52 cards <small class="card-table-scope">· ${period === "all" ? "All time" : period+" days"}</small></summary>${sequence?"":`<select id="card-sort" class="card-sort-select" aria-label="Card order">${([["position","Position"],["mastery","Weakest recall"],["speed","Slowest recent recall"],["accuracy","Lowest recent accuracy"],["misses","Latest first miss"]] as const).map(([id,label])=>`<option value="${id}" ${cardSort===id?"selected":""}>${label}</option>`).join("")}</select>`}<div class="table-wrap"><table class="deck-table"><thead><tr><th>Position / card</th><th>Answers</th><th>Accuracy</th><th>Median</th></tr></thead><tbody>${rows.map(({position,stats:ss,weakest:m})=>`<tr><td><button class="card-detail" data-position="${position}"><span class="position-number">${position}</span><span>${cardName(position)}${m?`<small class="recall-label" title="Recall score ${m.score.toFixed(0)}/100">${m.category}${filter==="all"?m.direction==="card-number"?" · C → #":" · # → C":""}${m.consistency==="Variable"?" · variable":""}</small>`:""}</span></button></td><td>${ss.total||"—"}${!sequence&&ss.total?`<small class="sample-count">${ss.timedCount} timed</small>`:""}</td><td><span class="accuracy ${ss.eligibleTotal&&ss.accuracy<75?"low":""}">${ss.eligibleTotal?ss.accuracy.toFixed(0)+"%":"—"}</span></td><td>${fmtTime(ss.medianMs)}</td></tr>`).join("")}</tbody></table></div></details>`;
+ return `<details id="all-cards" data-disclosure="cards" class="report-section" ${cardsExpanded?"open":""}><summary>All 52 cards <small class="card-table-scope">· ${period === "all" ? "All time" : period+" days"}</small></summary>${sequence?"":`<select id="card-sort" class="card-sort-select" aria-label="Card order">${([["position","Position"],["mastery","Weakest recall"],["speed","Slowest recent recall"],["accuracy","Lowest recent accuracy"],["misses","Latest first miss"]] as const).map(([id,label])=>`<option value="${id}" ${cardSort===id?"selected":""}>${label}</option>`).join("")}</select>`}<div class="table-wrap"><table class="deck-table"><thead><tr><th>Position / card</th><th>Answers</th><th>Accuracy</th><th>Median</th></tr></thead><tbody>${rows.map(({position,stats:ss,weakest:m})=>`<tr data-exposure-position="${position}"><td><button class="card-detail" data-position="${position}"><span class="position-number">${position}</span><span>${cardName(position)}${m?`<small class="recall-label" title="Recall score ${m.score.toFixed(0)}/100">${m.category}${filter==="all"?m.direction==="card-number"?" · C → #":" · # → C":""}${m.consistency==="Variable"?" · variable":""}</small>`:""}</span></button></td><td>${ss.total||"—"}${!sequence&&ss.total?`<small class="sample-count">${ss.timedCount} timed</small>`:""}</td><td><span class="accuracy ${ss.eligibleTotal&&ss.accuracy<75?"low":""}">${ss.eligibleTotal?ss.accuracy.toFixed(0)+"%":"—"}</span></td><td>${fmtTime(ss.medianMs)}</td></tr>`).join("")}</tbody></table></div></details>`;
 }
 function emptyResults() {
   const sequence = filter.startsWith("sequence");
   const action = sequence ? 'data-action="sequence-setup"' : 'data-action="position-setup"';
-  return `<div class="empty"><h2>No results in this view</h2><button class="primary" ${action}>${sequence ? "Go to sequence quiz" : "Go to practice"}</button></div>`;
+  return `<div class="empty"><h2>No results in this view</h2>${active?"":`<button class="primary" ${action}>${sequence ? "Go to sequence quiz" : "Go to practice"}</button>`}</div>`;
 }
 
+function automaticPanel(format:AnswerFormat) {
+ const {cards,automatic}=automaticCoverage(data.attempts,format,data.settings.speedTarget);
+ return `<details class="mastery-coverage" data-automatic-format="${format}"><summary>
+  <strong>${automatic}<small> / 52</small></strong><span>Automatic both ways<small>Current · ${formatName(format)}</small></span>
+ </summary><p>Recent recall across all practice dates. Each direction must independently meet the Automatic criteria.</p>
+ <div class="table-wrap"><table><thead><tr><th>Position / card</th><th>Card → number</th><th>Number → card</th></tr></thead><tbody>
+ ${cards.map(card=>`<tr data-exposure-position="${card.position}"><th scope="row">${card.position} · ${cardName(card.position)}</th><td>${card.cardNumber}</td><td>${card.numberCard}</td></tr>`).join("")}
+ </tbody></table></div></details>`;
+}
 function progress() {
+  const sequence=filter.startsWith("sequence");
   const attempts = filtered(),
-    s = summary(filter.startsWith("sequence") ? attempts.map(a => ({...a,recentExposure:false})) : attempts),
+    s = summary(attempts),
     slow = attempts.filter(timingEligible),
     within = slow.filter(
       (a) => a.elapsedMs! <= data.settings.speedTarget * 1000,
     ).length;
+  const accuracy=sequence
+    ? (attempts.length ? attempts.filter(independent).length/attempts.length*100 : null)
+    : (s.eligibleTotal ? s.accuracy : null);
+  const formats:AnswerFormat[]=reportFormat==="all"?["direct-recall","multiple-choice"]:[reportFormat];
+  const mastery=sequence?"":formats.map(automaticPanel).join("");
   const sessions = [...data.sessions]
     .reverse()
-    .filter(session => (filter === "all" ? !isSequence(session.mode) : filter === "sequence" ? isSequence(session.mode) : session.mode === filter || session.focus?.mappings.some(m=>m.direction===filter) || (!isSequence(filter) && session.mode === "mixed")) &&
+    .filter(session => session.id!==active?.id && (filter === "all" ? !isSequence(session.mode) : filter === "sequence" ? isSequence(session.mode) : session.mode === filter || session.focus?.mappings.some(m=>m.direction===filter) || (!isSequence(filter) && session.mode === "mixed")) &&
       (period === "all" || session.startedAt >= Date.now() - Number(period) * 86400000) && (reportAnswerFormat() === "all" || formatOf(session) === reportAnswerFormat()));
   chrome(
-    `<section class="progress-controls" aria-label="Progress filters"><div class="segmented quiz-type-toggle" role="group" aria-label="Quiz type">${[["position","Position practice"],["sequence","Sequence quiz"]].map(([id,label]) => `<button data-stats-type="${id}" aria-pressed="${(filter.startsWith("sequence") ? "sequence" : "position") === id}" class="${(filter.startsWith("sequence") ? "sequence" : "position") === id ? "selected" : ""}">${label}</button>`).join("")}</div><div class="segmented practice-toggle position-directions" role="group" aria-label="${filter.startsWith("sequence") ? "Sequence direction" : "Practice type"}">${(filter.startsWith("sequence") ? [["sequence-forward","Forward"],["sequence-backward","Backward"],["sequence","Combined"]] : [["all","Mixed"],["card-number","Card → number"],["number-card","Number → card"]]).map(([id,label]) => `<button data-stats-direction="${id}" aria-pressed="${filter === id}" class="${filter === id ? "selected" : ""}">${label}</button>`).join("")}</div>${formatToggle(reportAnswerFormat(),"report")}<div class="segmented stats-period-toggle" role="group" aria-label="Statistics period">${[["7","7 days"],["30","30 days"],["all","All time"]].map(([id,label]) => `<button data-stats-period="${id}" aria-pressed="${period === id}" class="${period === id ? "selected" : ""}">${label}</button>`).join("")}</div>${resultsCoverage(attempts)}</section><div class="summary-grid stat-cards"><div><strong>${s.eligibleTotal ? s.accuracy.toFixed(0) + "%" : "—"}</strong><span>Independent accuracy</span></div><div><strong>${fmtTime(s.medianMs)}</strong><span>Median recall</span></div><div><strong>${s.total}</strong><span>Questions answered</span></div><div><strong>${slow.length ? Math.round((within / slow.length) * 100) + "%" : "—"}</strong><span>Within ${data.settings.speedTarget}s target</span></div></div>${confusionsPanel()}${filter.startsWith("sequence")?"":trend()}${!s.total ? emptyResults() : `${filter.startsWith("sequence") ? sequenceTrend() : ""}<div class="report-notes"><span>${s.wrong} first-answer misses</span><span>${s.hints} questions with hints</span><span>${new Set(attempts.map((a) => a.position)).size}/52 cards practiced</span></div>`}${filter.startsWith("sequence") ? sequenceBests() : directionInsights()}${filter.startsWith("sequence")?"":benchmarkHistory(attempts)}${perCardResults(attempts)}<details id="session-history" data-disclosure="history" class="report-section" ${historyExpanded?"open":""}><summary>Sessions (${sessions.length})</summary>${
+    `<section class="progress-controls" aria-label="Progress filters"><div class="segmented quiz-type-toggle" role="group" aria-label="Quiz type">${[["position","Position practice"],["sequence","Sequence quiz"]].map(([id,label]) => `<button data-stats-type="${id}" aria-pressed="${(filter.startsWith("sequence") ? "sequence" : "position") === id}" class="${(filter.startsWith("sequence") ? "sequence" : "position") === id ? "selected" : ""}">${label}</button>`).join("")}</div><div class="segmented practice-toggle position-directions" role="group" aria-label="${filter.startsWith("sequence") ? "Sequence direction" : "Practice type"}">${(filter.startsWith("sequence") ? [["sequence-forward","Forward"],["sequence-backward","Backward"],["sequence","Combined"]] : [["all","Mixed"],["card-number","Card → number"],["number-card","Number → card"]]).map(([id,label]) => `<button data-stats-direction="${id}" aria-pressed="${filter === id}" class="${filter === id ? "selected" : ""}">${label}</button>`).join("")}</div>${formatToggle(reportAnswerFormat(),"report")}<div class="segmented stats-period-toggle" role="group" aria-label="Statistics period">${[["7","7 days"],["30","30 days"],["all","All time"]].map(([id,label]) => `<button data-stats-period="${id}" aria-pressed="${period === id}" class="${period === id ? "selected" : ""}">${label}</button>`).join("")}</div>${resultsCoverage(attempts)}</section><div class="summary-grid stat-cards"><div><strong>${accuracy===null?"—":accuracy.toFixed(0)+"%"}</strong><span>${sequence?"First-try accuracy":"Independent accuracy"}</span></div><div><strong>${fmtTime(s.medianMs)}</strong><span>Median recall</span></div><div><strong>${s.total}</strong><span>Questions answered</span></div><div><strong>${slow.length ? Math.round((within / slow.length) * 100) + "%" : "—"}</strong><span>Within ${data.settings.speedTarget}s target</span></div></div>${mastery}${confusionsPanel()}${filter.startsWith("sequence")?"":trend()}${!s.total ? emptyResults() : `${filter.startsWith("sequence") ? sequenceTrend() : ""}<div class="report-notes"><span>${s.wrong} first-answer misses</span><span>${s.hints} questions with hints</span><span>${new Set(attempts.map((a) => a.position)).size}/52 cards practiced</span></div>`}${filter.startsWith("sequence") ? sequenceBests() : directionInsights()}${filter.startsWith("sequence")?"":benchmarkHistory(attempts)}${perCardResults(attempts)}<details id="session-history" data-disclosure="history" class="report-section" ${historyExpanded?"open":""}><summary>Sessions (${sessions.length})</summary>${
       sessions.length
         ? `<div class="history-list">${sessions
             .slice(0, historyLimit)
@@ -755,19 +831,19 @@ function progress() {
               const sessionAttempts = attempts.filter((a) => a.sessionId === session.id);
               const ss = session.focus?drillSummary(sessionAttempts).practice:summary(sessionAttempts);
               const run = session.runTarget ? sequenceResult(session, data.attempts) : null;
-              return `<div class="history-entry"><button class="history-row" data-session="${esc(session.id)}"><div><strong>${fmtDate(session.startedAt)} · ${new Date(session.startedAt).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" })}</strong><span>${!isSequence(filter) && filter !== "all" ? modeName(filter as Direction) : sessionDirectionName(session)} · ${run ? `${run.total}/52 · ${run.complete ? "complete" : "partial"} · ${formatName(formatOf(session))}` : `${sessionLabel(session,data.attempts.filter(a=>a.sessionId===session.id).length)} · ${formatName(formatOf(session))}`}</span></div><div><strong>${run ? run.accuracy.toFixed(0) + "%" : ss.eligibleTotal ? ss.accuracy.toFixed(0) + "%" : "—"}</strong>${session.focus?"<small>Practice</small>":""}<span>${run ? runTime(run.scoredMs) : fmtTime(ss.medianMs)}</span></div></button><button class="delete-session" data-delete-session="${esc(session.id)}" aria-label="Delete session from ${esc(fmtDate(session.startedAt))}">${uiIcon("trash")}</button></div>`;
+              return `<div class="history-entry"><button class="history-row" data-session="${esc(session.id)}"><div><strong>${fmtDate(session.startedAt)} · ${new Date(session.startedAt).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" })}</strong><span>${!isSequence(filter) && filter !== "all" ? modeName(filter as Direction) : sessionDirectionName(session)} · ${run ? `${run.total}/52 · ${run.complete ? "complete" : "partial"} · ${formatName(formatOf(session))}` : `${sessionLabel(session,data.attempts.filter(a=>a.sessionId===session.id).length)} · ${formatName(formatOf(session))}`}</span></div><div><strong>${run ? run.accuracy.toFixed(0) + "%" : ss.eligibleTotal ? ss.accuracy.toFixed(0) + "%" : "—"}</strong>${session.focus?"<small>Practice</small>":""}<span>${run ? runTime(run.scoredMs) : fmtTime(ss.medianMs)}</span></div></button><button class="delete-session" data-delete-session="${esc(session.id)}" ${active?"disabled":""} aria-label="Delete session from ${esc(fmtDate(session.startedAt))}">${uiIcon("trash")}</button></div>`;
             })
             .join(
               "",
             )}</div>${sessions.length > historyLimit ? '<button class="text-button" data-action="more-history">Show more sessions</button>' : ""}`
         : '<p class="muted">No sessions in this period.</p>'
-    }</details>${recentlyDeleted()}<div class="export-row"><button class="text-button" data-action="export">↓ Export backup</button><button class="text-button" data-action="csv">↓ Export results CSV</button></div><details class="report-section scoring-notes"><summary>Scoring notes</summary><p class="footnote">Independent accuracy excludes recent exposure; hints and reveals count as failures. Timing also excludes interruptions. ${reportAnswerFormat() === "all" ? "Choose one answer format for comparable timing." : reportAnswerFormat() === "direct-recall" ? "Direct recall timing includes entering your answer." : "Multiple choice measures recognition; fast guesses can still be correct."}</p></details>`,
+    }</details>${recentlyDeleted()}<div class="export-row"><button class="text-button" data-action="export">↓ Export backup</button><button class="text-button" data-action="csv">↓ Export results CSV</button></div><details class="report-section scoring-notes"><summary>Scoring notes</summary><p class="footnote">${sequence?"First-try accuracy includes recently seen prompts and requires a correct first answer without help. Median recall and the speed target use fresh, uninterrupted correct answers.":"Independent accuracy excludes recent exposure. Hints and reveals count as failures. Timing also excludes interruptions."} ${reportAnswerFormat() === "all" ? "Choose one answer format for comparable timing." : reportAnswerFormat() === "direct-recall" ? "Direct recall timing includes entering your answer." : "Multiple choice measures recognition; fast guesses can still be correct."}</p></details>`,
   );
 }
 function recentlyDeleted() {
   const deleted = [...(data.deletedSessions ?? [])].sort((a,b) => b.deletedAt-a.deletedAt);
   if (!deleted.length) return "";
-  return `<details class="report-section deleted-history"><summary>Recently deleted (${deleted.length})</summary>${deleted.map(({session, attempts}) => `<div class="history-entry"><div class="deleted-session-info"><strong>${fmtDate(session.startedAt)} · ${new Date(session.startedAt).toLocaleTimeString(undefined,{hour:"numeric",minute:"2-digit"})}</strong><span>${sessionDirectionName(session)} · ${formatName(formatOf(session))} · ${sessionLabel(session,attempts.length)}</span></div><button class="secondary restore-session" data-restore-session="${esc(session.id)}">Restore</button></div>`).join("")}</details>`;
+  return `<details class="report-section deleted-history"><summary>Recently deleted (${deleted.length})</summary>${deleted.map(({session, attempts}) => `<div class="history-entry"><div class="deleted-session-info"><strong>${fmtDate(session.startedAt)} · ${new Date(session.startedAt).toLocaleTimeString(undefined,{hour:"numeric",minute:"2-digit"})}</strong><span>${sessionDirectionName(session)} · ${formatName(formatOf(session))} · ${sessionLabel(session,attempts.length)}</span></div><button class="secondary restore-session" data-restore-session="${esc(session.id)}" ${active?"disabled":""}>Restore</button></div>`).join("")}</details>`;
 }
 function confirmRestoreSession(id: string) {
   if (active || storageConflict || storageProblem) return;
@@ -813,6 +889,7 @@ function confirmDeleteSession(id: string) {
   render();
 }
 function detail(position: number) {
+  if(active)noteBrowsingExposure(position);
   const format = reportAnswerFormat();
   const attempts = filtered().filter((a) => a.position === position);
   showDialog(
@@ -835,7 +912,7 @@ function attemptList(attempts: Attempt[]) {
 }
 function settings() {
   chrome(
-    `<section class="settings-panel"><label>Session length<select id="minutes">${[1, 3, 5, 10].map((n) => `<option value="${n}" ${data.settings.minutes === n ? "selected" : ""}>${n} minutes</option>`).join("")}</select></label><label>Speed target<select id="speed">${[2, 3, 5, 8, 10].map((n) => `<option value="${n}" ${data.settings.speedTarget === n ? "selected" : ""}>${n} seconds</option>`).join("")}</select></label><label class="toggle-row"><span>Prioritize slower recall</span><input id="adaptive-speed" type="checkbox" ${data.settings.speedAdaptive ? "checked" : ""}/></label></section><section class="settings-panel"><button class="secondary" data-action="learning-guide">How learning works</button></section><section class="settings-panel"><button class="primary" data-action="export">Export a backup ↓</button><label class="file-label">Restore from a backup<input type="file" id="import" accept="application/json,.json"/></label></section><section class="settings-panel"><button class="primary" data-action="install">${installPrompt ? "Install app ↗" : "How to install ↗"}</button><p id="offline-status" class="muted">${navigator.onLine ? "Online" : "Offline"} · ${navigator.serviceWorker?.controller ? "Offline app ready" : "Offline setup available on the published site"}</p></section><p class="footnote">Independent practice companion for Juan Tamariz’s Mnemonica. Deckwise v0.3 · <a href="https://www.me.uk/cards/" target="_blank" rel="noopener">Card artwork: Adrian Kennard (CC0)</a>.</p>`,
+    `<section class="settings-panel"><label>Session length<select id="minutes">${[1, 3, 5, 10].map((n) => `<option value="${n}" ${data.settings.minutes === n ? "selected" : ""}>${n} minutes</option>`).join("")}</select></label><label>Speed target<select id="speed">${[2, 3, 5, 8, 10].map((n) => `<option value="${n}" ${data.settings.speedTarget === n ? "selected" : ""}>${n} seconds</option>`).join("")}</select></label><label class="toggle-row"><span>Prioritize slower recall</span><input id="adaptive-speed" type="checkbox" ${data.settings.speedAdaptive ? "checked" : ""}/></label></section><section class="settings-panel"><button class="secondary" data-action="learning-guide">How learning works</button></section><section class="settings-panel"><button class="primary" data-action="export">Export a backup ↓</button><label class="file-label">Restore from a backup<input type="file" id="import" accept="application/json,.json" ${active||storageConflict?"disabled":""}/></label></section><section class="settings-panel"><button class="primary" data-action="install">${installPrompt ? "Install app ↗" : "How to install ↗"}</button><p id="offline-status" class="muted">${navigator.onLine ? "Online" : "Offline"} · ${navigator.serviceWorker?.controller ? "Offline app ready" : "Offline setup available on the published site"}</p></section><p class="footnote">Independent practice companion for Juan Tamariz’s Mnemonica. Deckwise v0.3 · <a href="https://www.me.uk/cards/" target="_blank" rel="noopener">Card artwork: Adrian Kennard (CC0)</a>.</p>`,
   );
 }
 function download(name: string, content: string, type: string) {
@@ -925,13 +1002,22 @@ function showDialog(body: string) {
   dialog.showModal();
   bind(dialog);
 }
-function route(next: typeof view) {
-  if (active) {
-    finish();
-    document.querySelector("dialog")?.remove();
-  }
-  view = next;
-  window.scrollTo(0, 0);
+function setPracticePaused(next:boolean) {
+  if(!active || storageConflict || paused===next)return;
+  tick();
+  paused=next;
+  if(q && q.firstCorrect===null)q.interrupted=true;
+  if(active.runTarget)active.elapsedMs=sessionElapsed;
+  if(active.focus)active.focus.elapsedMs=sessionElapsed;
+  if(active.benchmark)active.benchmark.elapsedMs=sessionElapsed;
+  if(sessionTarget(active)!==undefined)save();
+  lastTick=performance.now();
+}
+function route(next: View) {
+  if(next===view)return;
+  if(active && view==="practice")setPracticePaused(true);
+  view=next;
+  window.scrollTo(0,0);
   render();
 }
 function setStatsPeriod(next: "7" | "30" | "all") {
@@ -955,6 +1041,7 @@ function bind(root: ParentNode = app) {
     start(mode,1,review.mappings,review.format,{kind:"recheck",passes:1,sourceSessionId:review.sourceId,recheckStage:review.stage});
   });
   root.querySelectorAll<HTMLElement>("[data-confusion]").forEach(b=>b.onclick=()=>{
+    if(active)return;
     const {format,pairs}=selectedConfusions(),pair=pairs[Number(b.dataset.confusion)];if(!pair)return;
     start(pair.direction,1,pair.positions.map(position=>({position,direction:pair.direction})),format,{kind:"confusion"});
   });
@@ -978,8 +1065,11 @@ function bind(root: ParentNode = app) {
   root.querySelectorAll<HTMLElement>("[data-minutes]").forEach(b=>b.onclick=()=>{data.settings.minutes=Number(b.dataset.minutes);save();render();});
   root.querySelectorAll<HTMLElement>("[data-sequence-start]").forEach(b=>b.onclick=()=>{sequenceStart=b.dataset.sequenceStart as typeof sequenceStart;saveUi();render();});
   root.querySelectorAll<HTMLElement>("[data-browse-position]").forEach(b=>b.onclick=()=>{deckIndex=Number(b.dataset.browsePosition)-1;deckMode="browse";window.scrollTo(0,0);render();});
-  root.querySelectorAll<HTMLDetailsElement>("[data-disclosure]").forEach(d=>d.addEventListener("toggle",()=>{if(!d.isConnected)return;if(d.dataset.disclosure==="cards")cardsExpanded=d.open;else historyExpanded=d.open;saveUi();}));
-  root.querySelectorAll<HTMLElement>("[data-practice-direction]").forEach(b => b.onclick = () => {practiceType="position";data.settings.mode = b.dataset.practiceDirection as Mode; if (reportFormat !== "all") data.settings.answerFormat = reportFormat; save(); route("practice");});
+  root.querySelectorAll<HTMLDetailsElement>("[data-disclosure]").forEach(d=>d.addEventListener("toggle",()=>{if(!d.isConnected)return;if(d.dataset.disclosure==="cards")cardsExpanded=d.open;
+    else if(d.dataset.disclosure==="exercises")exercisesExpanded=d.open;
+    else historyExpanded=d.open;
+    saveUi();}));
+  root.querySelectorAll<HTMLElement>("[data-practice-direction]").forEach(b => b.onclick = () => {if(active)return;practiceType="position";data.settings.mode = b.dataset.practiceDirection as Mode; if (reportFormat !== "all") data.settings.answerFormat = reportFormat; save(); route("practice");});
   root.querySelectorAll<HTMLElement>("[data-restore-session]").forEach(b => b.onclick = () => confirmRestoreSession(b.dataset.restoreSession!));
   root.querySelectorAll<HTMLElement>("[data-deck-mode]").forEach(b => b.onclick = () => {deckMode = b.dataset.deckMode as typeof deckMode; render();});
   root.querySelectorAll<HTMLElement>("[data-sequence-direction]").forEach(b => b.onclick = () => {sequenceDirection = b.dataset.sequenceDirection as SequenceDirection; render();});
@@ -1011,7 +1101,7 @@ function bind(root: ParentNode = app) {
         const session = data.sessions.find((s) => s.id === b.dataset.session)!;
         const detailAttempts = isSequence(session.mode) ? data.attempts : filtered();
         showDialog(
-          `<div class="eyebrow">${fmtDate(session.startedAt)}</div>${session.runTarget ? runResults(session) : session.focus ? drillResults(session,data.attempts.filter(a=>a.sessionId===session.id)) : `<h2>${filter === "all"||filter==="sequence" ? sessionDirectionName(session) : modeName(filter as Direction)}</h2><p>${session.focus||session.benchmark?sessionLabel(session,data.attempts.filter(a=>a.sessionId===session.id).length):session.duration / 60000+"-minute session"} · ${formatName(formatOf(session))}</p>`}${attemptList(detailAttempts.filter((a) => a.sessionId === session.id).reverse())}<button class="text-button danger" data-delete-session="${esc(session.id)}">Delete session</button>`,
+          `<div class="eyebrow">${fmtDate(session.startedAt)}</div>${session.runTarget ? runResults(session) : session.focus ? drillResults(session,data.attempts.filter(a=>a.sessionId===session.id)) : `<h2>${filter === "all"||filter==="sequence" ? sessionDirectionName(session) : modeName(filter as Direction)}</h2><p>${session.focus||session.benchmark?sessionLabel(session,data.attempts.filter(a=>a.sessionId===session.id).length):session.duration / 60000+"-minute session"} · ${formatName(formatOf(session))}</p>`}${attemptList(detailAttempts.filter((a) => a.sessionId === session.id).reverse())}<button class="text-button danger" data-delete-session="${esc(session.id)}" ${active?"disabled":""}>Delete session</button>`,
         );
       }),
   );
@@ -1056,16 +1146,15 @@ function bind(root: ParentNode = app) {
           case "next":
             if (!paused && q?.done) newQuestion();
             break;
+          case "resume-session":
+            if(!active || storageConflict)return;
+            view="practice";
+            window.scrollTo(0,0);
+            setPracticePaused(false);
+            render();
+            break;
           case "pause":
-            if (storageConflict) return;
-            const resume = paused;
-            tick();
-            paused = !resume;
-            if (active?.runTarget) {active.elapsedMs = sessionElapsed; save();}
-            if(active?.focus){active.focus.elapsedMs=sessionElapsed;save();}
-            if(active?.benchmark){active.benchmark.elapsedMs=sessionElapsed;save();}
-            if (q && q.firstCorrect === null) q.interrupted = true;
-            lastTick = performance.now();
+            setPracticePaused(!paused);
             render();
             break;
           case "hint":
@@ -1148,11 +1237,12 @@ function bind(root: ParentNode = app) {
     .querySelector<HTMLInputElement>("#import")
     ?.addEventListener("change", async (e) => {
       const file = (e.target as HTMLInputElement).files?.[0];
-      if (!file) return;
+      if (active || storageConflict || !file) return;
       try {
         if (file.size > 20000000)
           throw Error("Backup is too large (maximum 20 MB).");
         const candidate = validate(JSON.parse(await file.text()));
+        if(active || storageConflict)return;
         if (
           confirm(
             `Restore ${candidate.attempts.length} answers and ${candidate.sessions.length} sessions? This replaces current progress.`,
@@ -1182,10 +1272,11 @@ function bind(root: ParentNode = app) {
 document.addEventListener("keydown", (e) => {
   if (
     document.querySelector("dialog[open]") ||
+    ((e.key==="Enter" || e.key===" ") && (e.target as HTMLElement).closest?.("nav, .brand, .session-controls")) ||
     ["INPUT", "SELECT", "TEXTAREA"].includes((e.target as HTMLElement).tagName)
   )
     return;
-  if (active && !paused && q) {
+  if (active && view==="practice" && !paused && q) {
     if (q.answerFormat === "direct-recall") {
       if (e.ctrlKey || e.metaKey || e.altKey) return;
       if (e.key === "Enter") {
