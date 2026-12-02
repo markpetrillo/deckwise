@@ -576,6 +576,17 @@ test("early drill endings preserve wrong answers, hints and incomplete status",(
  assert.equal(a.elapsedMs,300);assert.equal(a.finalElapsedMs,500);assert.equal(d.sessions.at(-1).focus.completed,false);
  assert.ok(ui.dialogHtml().includes("Drill ended"));assert.deepEqual(validate(d),d);
 });
+test("main navigation keeps the same tab order and identifies the current page on every screen",()=>{
+ const ui=appHarness();
+ const views=["practice","progress","deck","settings"];
+ for(const view of views){
+  ui.click("data-view",view);
+  const buttons: {dataset:{view:string},attrs:Record<string,string>}[]=ui.app.querySelectorAll("[data-view]");
+  assert.deepEqual(buttons.map(b=>b.dataset.view),views);
+  assert.deepEqual(buttons.filter(b=>b.attrs["aria-current"]==="page").map(b=>b.dataset.view),[view]);
+ }
+});
+
 test("legacy Deck quiz preferences migrate to Practice without losing setup or history",()=>{
  const d=emptyData();d.settings.sequenceAnswerFormat="direct-recall";
  const old={version:1,view:"deck",deckMode:"quiz",sequenceDirection:"sequence-backward",sequenceStart:"random",filter:"sequence"};
